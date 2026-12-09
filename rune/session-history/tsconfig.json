@@ -1,0 +1,15 @@
+{
+  "compilerOptions": {
+    "target": "ES2022",
+    "module": "Preserve",
+    "moduleResolution": "Bundler",
+    "allowJs": true,
+    "checkJs": true,
+    "strict": true,
+    "noEmit": true,
+    "lib": ["ES2022"],
+    "types": []
+  },
+  "files": [".rune-types/opencode.d.ts", "plugin/init.js"],
+  "include": [".rune-types/types/*.d.ts"]
+}

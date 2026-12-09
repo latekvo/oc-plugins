@@ -1,0 +1,5 @@
+id = "session-history"
+name = "Session prompt history"
+version = "0.1.0"
+contract = "1.19"
+description = "Up and Down in a session's composer recall only the prompts sent in that session."
