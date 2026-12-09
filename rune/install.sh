@@ -17,6 +17,7 @@ for c in rune-opencode rune-opencode.stable rune-opencode.beta; do
   if [ -d "$data/$c" ]; then channels="$channels $c"; fi
 done
 channels=${channels:-rune-opencode}
+rune=""
 
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
@@ -33,6 +34,7 @@ for p in $plugins; do
       cp "$src/plugin.toml" "$src"/*.js "$dest/"
       echo "Installed $p to $dest"
     done
+    rune=1
   else
     mkdir -p "$server"
     cp "$src/index.ts" "$server/$p.ts"
@@ -40,4 +42,4 @@ for p in $plugins; do
   fi
 done
 
-echo "Restart OpenCode (Rune) and enable each plugin when it asks. The OpenCode server loads session-send on its own."
+if [ -n "$rune" ]; then echo "Restart OpenCode (Rune) and enable each plugin when it asks."; fi
