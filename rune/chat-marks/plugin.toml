@@ -1,0 +1,6 @@
+id = "chat-marks"
+name = "Chat marks"
+version = "0.1.0"
+contract = "1.19"
+description = "Pin chats to the top of the tab list and mark them important."
+stores = [{ name = "marks", scope = "global" }]

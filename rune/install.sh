@@ -2,7 +2,7 @@
 # Installs plugins from github.com/latekvo/oc-plugins. Usage: install.sh [plugin...] (default: all)
 set -eu
 
-all="pinned-prompt session-history session-send"
+all="pinned-prompt session-history session-send chat-marks"
 plugins=${*:-$all}
 
 case "$(uname -s)" in
@@ -32,6 +32,7 @@ for p in $plugins; do
       rm -rf "$dest"
       mkdir -p "$dest"
       cp "$src/plugin.toml" "$src"/*.js "$dest/"
+      if [ -d "$src/icons" ]; then cp -R "$src/icons" "$dest/"; fi
       echo "Installed $p to $dest"
     done
     rune=1
