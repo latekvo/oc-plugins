@@ -2,7 +2,7 @@
 # Installs plugins from github.com/latekvo/oc-plugins. Usage: install.sh [plugin...] (default: all)
 set -eu
 
-all="pinned-prompt session-history session-send chat-marks"
+all="pinned-prompt session-history session-send chat-marks auto-compact-idle auto-compact-threshold"
 plugins=${*:-$all}
 
 case "$(uname -s)" in
