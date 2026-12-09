@@ -2,7 +2,7 @@
 
 | Plugin | What it does |
 | --- | --- |
-| [pinned-prompt](pinned-prompt) | Pins the session's latest prompt under the header while its reply scrolls; press it to jump back. |
+| [pinned-prompt](pinned-prompt) | Pins the prompt of the turn you're reading under the header; press it to jump back. |
 | [session-history](session-history) | Up and Down in a session's composer recall only that session's prompts. |
 | [session-send](session-send) | A server plugin: an `opencode.session.send` tool that lets an agent message another session. |
 

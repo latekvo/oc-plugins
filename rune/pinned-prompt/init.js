@@ -1,5 +1,5 @@
-// Pins the session's latest prompt under the session header once it scrolls above the view; pressing it scrolls the
-// timeline back to it.
+// Pins the prompt of the turn being read under the session header while that prompt is above the view, as a sticky
+// section header; pressing it scrolls the timeline back to it.
 const plugin = require("@opencode/plugin")
 const ui = require("@opencode/ui")
 
@@ -31,6 +31,17 @@ const enterCurve = bezier(0.2, 0.8, 0.2, 1)
 const exitCurve = bezier(0.4, 0, 1, 1)
 // How long a press waits for the timeline to land on the prompt before it reads the anchor again.
 const LANDING_S = 1.5
+// Prompts the server lists per page, and how long a failed read waits before the next try.
+const PROMPTS_PAGE = 50
+const RETRY_S = 5
+/** @type {Anchor} */
+const NO_ANCHOR = Object.freeze({ prompt: null, active: null, next: null })
+// Asks the server for media refs rather than the bytes of a prompt's images.
+const MEDIA_REFS = Object.freeze({ "x-opencode-capabilities": "experimental-media-uri" })
+// Frames a probed sidebar section gets to draw before the sidebar counts as gone.
+const PROBE_FRAMES = 3
+// A streaming reply changes the turns with every word, and each read of them rebuilds every turn's text.
+const TURNS_SETTLE_S = 0.25
 
 const BAND = Object.freeze({ fill: "bg-base", pt: 16, pb: 8, justify: "end" })
 const BUBBLE = Object.freeze({
@@ -50,20 +61,27 @@ const ARROW = Object.freeze({ size: 16, color: "icon-weak", mt: 2.5 })
 const WORDS = Object.freeze({ size: 14, weight: 440, lineHeight: 21, color: "text-strong", maxLines: 2, dir: "auto", shrink: true })
 
 /**
- * `t` is how far the band's enter (`shown`, `returning`) or exit (`leaving`) has run, in seconds.
+ * `t` is how far the band's enter (`shown`, `returning`) or exit (`leaving`) has run, in seconds. `landed` is the prompt a
+ * press brought to the top, while the reader hasn't moved off it.
  * @typedef {{ session: string, id: string, text: string }} Prompt
- * @typedef {{ kind: "hidden" }
+ * @typedef {{ on: string, off: string | null }} Landed
+ * @typedef {{ kind: "hidden", landed: Landed | null }
  *   | { kind: "shown", prompt: Prompt, t: number }
  *   | { kind: "returning", prompt: Prompt, t: number, press: number }
- *   | { kind: "leaving", prompt: Prompt, t: number }} Phase
- * @typedef {{ type: "anchor", prompt: Prompt | null } // the latest prompt while it is above the view
+ *   | { kind: "leaving", prompt: Prompt, t: number, landed: Landed | null }} Phase
+ * @typedef {{ prompt: Prompt | null, active: string | null, next: string | null }} Anchor
+ * @typedef {({ type: "anchor" } & Anchor)
  *   | { type: "press", press: number }
- *   | { type: "landing-timeout", press: number, prompt: Prompt | null }
+ *   | ({ type: "landing-timeout", press: number } & Anchor)
  *   | { type: "frame", dt: number }} PhaseEvent
- * @typedef {{ type: "redraw" } | { type: "animate" } | { type: "scroll", prompt: Prompt, press: number } | { type: "await-landing", press: number }} Effect
+ * @typedef {{ type: "redraw" } | { type: "animate" } | { type: "probe-sidebar" } | { type: "scroll", prompt: Prompt, press: number }
+ *   | { type: "await-landing", press: number }} Effect
  */
 
 /**
+ * An anchor is the timeline's first row reaching below the viewport's top, which the header covers. `prompt` is the
+ * prompt of the anchor's turn while the anchor is past it, `active` the anchor's message and `next` the prompt after
+ * its turn.
  * @param {Phase} phase
  * @param {PhaseEvent} event
  * @returns {[Phase, Effect[]]}
@@ -71,17 +89,28 @@ const WORDS = Object.freeze({ size: 14, weight: 440, lineHeight: 21, color: "tex
 function step(phase, event) {
   /** @param {Prompt} prompt @param {number} t @returns {[Phase, Effect[]]} */
   const show = (prompt, t) => [{ kind: "shown", prompt, t }, [{ type: "redraw" }, { type: "animate" }]]
-  /** @param {Prompt} prompt @param {number} t @returns {[Phase, Effect[]]} */
-  const leave = (prompt, t) => [{ kind: "leaving", prompt, t: EXIT_S * (1 - Math.min(1, t / ENTER_S)) }, [{ type: "redraw" }, { type: "animate" }]]
+  /** @param {Prompt} prompt @param {number} t @param {Landed | null} landed @returns {[Phase, Effect[]]} */
+  const leave = (prompt, t, landed) => [
+    { kind: "leaving", prompt, t: EXIT_S * (1 - Math.min(1, t / ENTER_S)), landed },
+    [{ type: "redraw" }, { type: "animate" }],
+  ]
   switch (phase.kind) {
     case "hidden":
-      if (event.type === "anchor" && event.prompt) return show(event.prompt, 0)
-      return [phase, []]
+      if (event.type !== "anchor") return [phase, []]
+      if (phase.landed) {
+        const landed = stillLanded(phase.landed, event)
+        if (landed) return [{ kind: "hidden", landed }, []]
+      }
+      if (event.prompt) {
+        const [next, effects] = show(event.prompt, 0)
+        return [next, [...effects, { type: "probe-sidebar" }]]
+      }
+      return [{ kind: "hidden", landed: null }, []]
     case "shown":
       if (event.type === "anchor") {
-        if (!event.prompt) return leave(phase.prompt, phase.t)
+        if (!event.prompt) return leave(phase.prompt, phase.t, null)
         if (same(event.prompt, phase.prompt)) return [phase, []]
-        return show(event.prompt, event.prompt.session === phase.prompt.session ? phase.t : 0)
+        return show(event.prompt, event.prompt.id === phase.prompt.id ? phase.t : 0)
       }
       if (event.type === "press") {
         return [
@@ -92,26 +121,45 @@ function step(phase, event) {
       if (event.type === "frame" && phase.t < ENTER_S) return [{ ...phase, t: phase.t + event.dt }, [{ type: "redraw" }]]
       return [phase, []]
     case "returning":
-      // The rows a scroll passes keep the prompt above the view; only reaching it, or another session's prompt,
-      // ends the return.
-      if (event.type === "anchor") {
-        if (!event.prompt) return leave(phase.prompt, phase.t)
-        if (event.prompt.session !== phase.prompt.session) return show(event.prompt, 0)
+      // The rows of its turn a scroll passes keep the prompt above the view; reaching it, or another turn, ends the
+      // return.
+      if (event.type === "anchor" || (event.type === "landing-timeout" && event.press === phase.press)) {
+        if (!event.prompt) return leave(phase.prompt, phase.t, event.active === phase.prompt.id ? { on: phase.prompt.id, off: null } : null)
+        if (event.type === "landing-timeout" || event.prompt.session !== phase.prompt.session || event.prompt.id !== phase.prompt.id) {
+          return show(event.prompt, event.prompt.id === phase.prompt.id ? phase.t : 0)
+        }
         return [phase, []]
-      }
-      if (event.type === "landing-timeout" && event.press === phase.press) {
-        return event.prompt ? show(event.prompt, phase.t) : leave(phase.prompt, phase.t)
       }
       if (event.type === "frame" && phase.t < ENTER_S) return [{ ...phase, t: phase.t + event.dt }, [{ type: "redraw" }]]
       return [phase, []]
     case "leaving":
-      if (event.type === "anchor" && event.prompt) return show(event.prompt, ENTER_S * (1 - Math.min(1, phase.t / EXIT_S)))
+      if (event.type === "anchor") {
+        const landed = phase.landed && stillLanded(phase.landed, event)
+        if (landed) return [{ ...phase, landed }, []]
+        if (event.prompt) return show(event.prompt, ENTER_S * (1 - Math.min(1, phase.t / EXIT_S)))
+        return [{ ...phase, landed: null }, []]
+      }
       if (event.type === "frame") {
         const t = phase.t + event.dt
-        return [t < EXIT_S ? { ...phase, t } : { kind: "hidden" }, [{ type: "redraw" }]]
+        return [t < EXIT_S ? { ...phase, t } : { kind: "hidden", landed: phase.landed }, [{ type: "redraw" }]]
       }
       return [phase, []]
   }
+}
+
+/**
+ * Whether the reader is still at the prompt a press landed on. It lands below the header, which then covers the end of
+ * the turn above it: that turn's rows become the anchor as soon as the timeline moves, though the reader is still at
+ * the landed prompt. Only another anchor in that turn, or one outside it, moves them off.
+ * @param {Landed} landed
+ * @param {Anchor} anchor
+ * @returns {Landed | null}
+ */
+function stillLanded(landed, anchor) {
+  if (!anchor.prompt) return anchor.active === landed.on ? landed : null
+  if (anchor.next !== landed.on) return null
+  if (landed.off === null) return { on: landed.on, off: anchor.active }
+  return anchor.active === landed.off ? landed : null
 }
 
 /** Whether the phase's band is still moving. @param {Phase} phase */
@@ -144,40 +192,94 @@ function bezier(x1, y1, x2, y2) {
 
 module.exports = plugin.defineWindow((ctx) => {
   const Layout = ctx.GetService("Layout")
+  const Server = ctx.GetService("Server")
   const Sessions = ctx.GetService("Sessions")
   const Theme = ctx.GetService("Theme")
   const Timeline = ctx.GetService("Timeline")
   const App = ctx.GetService("App")
 
   /** @type {Phase} */
-  let phase = { kind: "hidden" }
+  let phase = { kind: "hidden", landed: null }
   // The window's and the sidebar's widths, which place the bubble over the timeline's column. The window's is unknown
   // until `window.bottom` renders; the sidebar's is 0 until a sidebar section measures it.
   let windowWidth = 0
+  let windowHeight = 0
   let sidebarWidth = 0
   let presses = 0
   let ticking = false
+  // How many times the sidebar section drew, so a probe can tell a sidebar that went away.
+  let sectionDraws = 0
+  /** @type {TaskHandle | null} */
+  let turnsChanged = null
+  /**
+   * Per session, the prompts the server listed, newest first, for turns whose prompt is older than the messages the app
+   * read: `next` continues the list, `retryAt` holds off a read after a failed one.
+   * @type {Map<string, { prompts: Prompt[], next: string | null, more: boolean, reading: boolean, retryAt: number }>}
+   */
+  const listed = new Map()
 
   /**
-   * The latest prompt once the timeline's anchor, the first row reaching below the viewport's top, is past it; null
-   * before that; undefined while the anchor is no turn. The anchor is the prompt itself both while it is under the
-   * header and once a scroll to it lands, so only a later anchor pins it.
-   * @returns {Prompt | null | undefined}
+   * The timeline's anchor (see `step`), or undefined until its prompt is known. Message ids ascend with time, which
+   * places any row's message, such as a later step of a long reply, a compaction or a notice, in its turn.
+   * @returns {Anchor | undefined}
    */
-  function abovePrompt() {
+  function readAnchor() {
     const session = Sessions.Routed()
     const active = Timeline.ActiveMessage()
-    if (!session || !active) return null
+    if (!session || !active) return NO_ANCHOR
     const turns = Timeline.Turns(session.id)
-    let latest = -1
-    let at = -1
-    for (let i = 0; i < turns.length; i++) {
-      if (turns[i].role === "user") latest = i
-      if (turns[i].messageId === active) at = i
+    if (turns.length === 0) return undefined
+    /** @type {TurnSummary | null} */
+    let prompt = null
+    let next = null
+    for (const turn of turns) {
+      if (turn.role !== "user") continue
+      if (turn.messageId > active) {
+        next = turn.messageId
+        break
+      }
+      prompt = turn
     }
-    if (at < 0) return undefined
-    if (latest < 0 || at <= latest) return null
-    return { session: session.id, id: turns[latest].messageId, text: turns[latest].text }
+    const found = prompt ? { session: session.id, id: prompt.messageId, text: prompt.text } : olderPrompt(session, turns[0].messageId)
+    if (found === undefined) return undefined
+    // As the official app, a prompt with no words doesn't pin (`message-timeline.tsx` `stickyPrompt`).
+    const pinned = found && found.id !== active && found.text.trim() ? found : null
+    return { prompt: pinned, active, next }
+  }
+
+  /**
+   * The newest prompt older than message `before`, the oldest the app read: a long reply's first page holds no prompt.
+   * @param {Session} session @param {string} before
+   * @returns {Prompt | null | undefined}
+   */
+  function olderPrompt(session, before) {
+    if (!Server.IsLive()) return null
+    let list = listed.get(session.id)
+    if (!list) {
+      list = { prompts: [], next: null, more: true, reading: false, retryAt: 0 }
+      listed.set(session.id, list)
+    }
+    const prompt = list.prompts.find((p) => p.id < before)
+    if (prompt || !list.more) return prompt ?? null
+    if (!list.reading && Date.now() >= list.retryAt) readPrompts(session, list)
+    return undefined
+  }
+
+  /** @param {Session} session @param {{ prompts: Prompt[], next: string | null, more: boolean, reading: boolean, retryAt: number }} list */
+  async function readPrompts(session, list) {
+    list.reading = true
+    const page = list.next ? `cursor=${Server.EncodeUri(list.next)}` : "order=desc"
+    const path = `/api/session/${Server.EncodeUri(session.id)}/message?type=user&limit=${PROMPTS_PAGE}&${page}`
+    const res = await Server.RequestAsync("GET", path, undefined, { server: session.serverId, headers: MEDIA_REFS })
+    list.reading = false
+    if (!res.ok || !Array.isArray(res.json?.data)) {
+      list.retryAt = Date.now() + RETRY_S * 1000
+      return
+    }
+    for (const m of res.json.data) list.prompts.push({ session: session.id, id: String(m.id), text: String(m.text ?? "") })
+    list.next = res.json.cursor?.next ?? null
+    list.more = list.next !== null && res.json.data.length > 0
+    anchor()
   }
 
   /** @param {PhaseEvent} event */
@@ -187,12 +289,13 @@ module.exports = plugin.defineWindow((ctx) => {
     for (const effect of effects) {
       if (effect.type === "redraw") header.Refresh()
       if (effect.type === "animate") tick()
+      if (effect.type === "probe-sidebar") probeSidebar()
       if (effect.type === "scroll" && !Timeline.ScrollToMessage(effect.prompt.session, effect.prompt.id)) {
-        dispatch({ type: "landing-timeout", press: effect.press, prompt: abovePrompt() ?? null })
+        dispatch({ type: "landing-timeout", press: effect.press, ...(readAnchor() ?? NO_ANCHOR) })
       }
       if (effect.type === "await-landing") {
         const press = effect.press
-        task.delay(LANDING_S, () => dispatch({ type: "landing-timeout", press, prompt: abovePrompt() ?? null }))
+        task.delay(LANDING_S, () => dispatch({ type: "landing-timeout", press, ...(readAnchor() ?? NO_ANCHOR) }))
       }
     }
   }
@@ -207,9 +310,22 @@ module.exports = plugin.defineWindow((ctx) => {
     ticking = false
   }
 
+  // A sidebar that goes away (another tab layout) draws its section no more, which no event reports: one that doesn't
+  // draw again when asked is gone.
+  async function probeSidebar() {
+    if (sidebarWidth === 0) return
+    const draws = sectionDraws
+    section.Refresh()
+    for (let i = 0; i < PROBE_FRAMES; i++) await task.wait()
+    if (sectionDraws === draws && sidebarWidth !== 0) {
+      sidebarWidth = 0
+      header.Refresh()
+    }
+  }
+
   function anchor() {
-    const prompt = abovePrompt()
-    if (prompt !== undefined) dispatch({ type: "anchor", prompt })
+    const read = readAnchor()
+    if (read) dispatch({ type: "anchor", ...read })
   }
 
   /** @param {Prompt} prompt @param {number} shown */
@@ -244,26 +360,34 @@ module.exports = plugin.defineWindow((ctx) => {
     },
   })
 
-  // Draws nothing: it only reports the window's width.
+  // Draws nothing: it only reports the window's size. Its height drops by the title bar's as the tab layout changes,
+  // which may take the sidebar away.
   ctx.AddSlot({
     id: "width",
     at: "window.bottom",
     render: (_view, props) => {
       const width = props.width ?? 0
-      if (width !== windowWidth) {
+      const height = props.height ?? 0
+      if (width !== windowWidth || height !== windowHeight) {
         windowWidth = width
-        task.defer(() => header.Refresh())
+        windowHeight = height
+        task.defer(() => {
+          header.Refresh()
+          probeSidebar()
+        })
       }
       return null
     },
   })
 
-  // No API reports the sidebar's width, so an empty section measures it.
-  ctx.AddSlot({
+  // No API reports the sidebar's width, so an empty section measures it. Its content's width alternates between draws
+  // so each draw reports again, as `onScroll` skips a repeat.
+  const section = ctx.AddSlot({
     id: "sidebar-width",
     at: "sidebar.section",
-    render: () =>
-      ui.box(
+    render: () => {
+      const content = PROBE_W + (++sectionDraws % 2)
+      return ui.box(
         {
           key: "pinned-prompt-sidebar-width",
           role: "none",
@@ -272,19 +396,25 @@ module.exports = plugin.defineWindow((ctx) => {
           scrollX: true,
           onScroll: (event) => {
             if (event.maxX === undefined) return
-            const width = PROBE_W - event.maxX + SIDEBAR_INSETS
+            const width = content - event.maxX + SIDEBAR_INSETS
             if (width !== sidebarWidth) {
               sidebarWidth = width
               header.Refresh()
             }
           },
         },
-        [ui.box({ w: PROBE_W, h: 0 })],
-      ),
+        [ui.box({ w: content, h: 0 })],
+      )
+    },
   })
 
   Timeline.ActiveMessageChanged.Connect(anchor)
-  Timeline.Changed.Connect(anchor)
+  Timeline.Changed.Connect(() => {
+    turnsChanged ??= task.delay(TURNS_SETTLE_S, () => {
+      turnsChanged = null
+      anchor()
+    })
+  })
   Sessions.RoutedChanged.Connect(anchor)
   Theme.Changed.Connect(() => header.Refresh())
   anchor()

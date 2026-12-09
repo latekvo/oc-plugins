@@ -1,5 +1,5 @@
 id = "pinned-prompt"
 name = "Pinned prompt"
-version = "0.1.0"
+version = "0.2.0"
 contract = "1.15"
-description = "Pins the session's latest prompt under the header while its reply scrolls; press it to scroll back."
+description = "Pins the prompt of the turn you're reading under the header; press it to scroll back."
