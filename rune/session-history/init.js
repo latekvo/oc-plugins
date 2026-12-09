@@ -2,15 +2,24 @@
 // composer keeps the app's own history, which spans every session.
 const plugin = require("@opencode/plugin")
 
+const SAVED_PER_SESSION = 50
+
 /**
- * @typedef {{ kind: "idle" } | { kind: "recalling", session: string, index: number, shown: string }} State
- * @typedef {{ type: "up" | "down", session: string, text: string, prompts: string[] }
- *   | { type: "edited", text: string }
- *   | { type: "routed" }} Event
+ * Where recall stands is the composer's text: one of the prompts, or empty. Text just set reaches the composer on the
+ * next frame, so until then it stands in for `Composer.Text()`.
+ * @typedef {{ kind: "settled" } | { kind: "landing", text: string }} State
+ * @typedef {{ type: "up" | "down", text: string, prompts: string[] } | { type: "landed", text: string }} Event
  * @typedef {{ handled: boolean, set?: string }} Effects
  */
 
 const PASS = { handled: false }
+
+/** @param {string} text */
+function show(text) {
+  // A trailing `@mention` or a lone `/command` would open its suggestions, which then take Up and Down.
+  const set = /(^|\s)@\S*$|^\/\S*$/.test(text) ? `${text} ` : text
+  return { state: /** @type {State} */ ({ kind: "landing", text: set }), effects: { handled: true, set } }
+}
 
 /**
  * @param {State} state
@@ -18,54 +27,63 @@ const PASS = { handled: false }
  * @returns {{ state: State, effects: Effects }}
  */
 function step(state, event) {
-  if (event.type === "routed") return { state: { kind: "idle" }, effects: PASS }
-  if (event.type === "edited") {
-    const kept = state.kind === "idle" || event.text === state.shown
-    return { state: kept ? state : { kind: "idle" }, effects: PASS }
+  if (event.type === "landed") {
+    const landed = state.kind === "landing" && state.text === event.text
+    return { state: landed ? { kind: "settled" } : state, effects: PASS }
   }
-  const at = state.kind === "recalling" && state.session === event.session && state.shown === event.text ? state : null
-  /** @param {number} index */
-  const show = (index) => ({
-    state: /** @type {State} */ ({ kind: "recalling", session: event.session, index, shown: event.prompts[index] }),
-    effects: { handled: true, set: event.prompts[index] },
-  })
+  const text = (state.kind === "landing" ? state.text : event.text).trim()
+  const at = text === "" ? -1 : event.prompts.findIndex((prompt) => prompt.trim() === text)
   if (event.type === "up") {
-    if (at) return at.index + 1 < event.prompts.length ? show(at.index + 1) : { state, effects: PASS }
-    // As in the app, recall starts only from an empty composer: elsewhere Up moves the caret.
-    if (event.text !== "") return { state: { kind: "idle" }, effects: PASS }
     // Taken even with nothing to recall, so the app's own history doesn't bring in other sessions' prompts.
-    return event.prompts.length > 0 ? show(0) : { state, effects: { handled: true } }
+    if (text === "") return event.prompts.length > 0 ? show(event.prompts[0]) : { state, effects: { handled: true } }
+    // As in the app, typed text keeps Up for the caret.
+    return at >= 0 && at + 1 < event.prompts.length ? show(event.prompts[at + 1]) : { state, effects: PASS }
   }
-  if (!at) return { state: { kind: "idle" }, effects: PASS }
-  // Recall started from an empty composer, so that is the draft to go back to.
-  return at.index > 0 ? show(at.index - 1) : { state: { kind: "idle" }, effects: { handled: true, set: "" } }
+  if (at > 0) return show(event.prompts[at - 1])
+  // Recall starts from an empty composer, so that is the draft to go back to.
+  return at === 0 ? show("") : { state, effects: PASS }
 }
 
 module.exports = plugin.defineWindow((ctx) => {
   const Composer = ctx.GetService("Composer")
   const Sessions = ctx.GetService("Sessions")
   const Timeline = ctx.GetService("Timeline")
+  const Saved = ctx.GetService("Store").SessionValue("prompts", /** @type {[string, string][]} */ ([]))
 
   /** @type {State} */
-  let state = { kind: "idle" }
+  let state = { kind: "settled" }
 
   /** @param {Event} event */
   function dispatch(event) {
     const next = step(state, event)
     state = next.state
-    if (next.effects.set !== undefined) Composer.SetText(next.effects.set)
+    const set = next.effects.set
+    if (set !== undefined) {
+      Composer.SetText(set)
+      task.spawn(async () => {
+        await task.wait()
+        dispatch({ type: "landed", text: set })
+      })
+    }
     return next.effects.handled
   }
 
-  /** @param {string} sessionId */
+  /**
+   * The session's prompts, newest first, each once. They are saved as well: the app later unloads a session's older
+   * messages (a tab left in the background, a restart), and those prompts are then missing from its turns.
+   * @param {string} sessionId
+   */
   function prompts(sessionId) {
-    /** @type {string[]} */
-    const sent = []
+    const byId = new Map(Saved.Get(sessionId))
     for (const turn of Timeline.Turns(sessionId)) {
-      // A prompt sent twice in a row is one entry, as the app records it.
-      if (turn.role === "user" && turn.text !== "" && sent[sent.length - 1] !== turn.text) sent.push(turn.text)
+      if (turn.role === "user" && turn.text.trim() !== "") byId.set(turn.messageId, turn.text)
     }
-    return sent.reverse()
+    const seen = new Set()
+    const sent = [...byId]
+      .sort(([a], [b]) => (a < b ? 1 : a > b ? -1 : 0))
+      .filter(([, text]) => !seen.has(text.trim()) && seen.add(text.trim()))
+    Saved.Set(sessionId, sent.slice(0, SAVED_PER_SESSION))
+    return sent.map(([, text]) => text)
   }
 
   /** @param {"up" | "down"} type */
@@ -73,7 +91,7 @@ module.exports = plugin.defineWindow((ctx) => {
     const session = Sessions.Routed()
     // Returning false hands the key on: to the caret, a picker, or whichever field has the keyboard.
     if (!session || !Composer.Focused() || Composer.Composing() || Composer.Picker()) return false
-    return dispatch({ type, session: session.id, text: Composer.Text(), prompts: prompts(session.id) })
+    return dispatch({ type, text: Composer.Text(), prompts: prompts(session.id) })
   }
 
   /** @type {[string, string, "up" | "down"][]} */
@@ -94,6 +112,10 @@ module.exports = plugin.defineWindow((ctx) => {
     })
   }
 
-  Composer.TextChanged.Connect((text) => dispatch({ type: "edited", text }))
-  Sessions.RoutedChanged.Connect(() => dispatch({ type: "routed" }))
+  let routed = Sessions.Routed()?.id
+  // Saves the prompts of the session being left while its messages are all still loaded.
+  Sessions.RoutedChanged.Connect((session) => {
+    if (routed) prompts(routed)
+    routed = session?.id
+  })
 })
