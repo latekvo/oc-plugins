@@ -10,6 +10,6 @@
     "lib": ["ES2022"],
     "types": []
   },
-  "files": [".rune-types/opencode.d.ts", "plugin/init.js"],
+  "files": [".rune-types/opencode.d.ts", "init.js"],
   "include": [".rune-types/types/*.d.ts"]
 }

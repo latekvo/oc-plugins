@@ -1,5 +1,4 @@
-// Lets an agent message another session with `opencode.session.send`, the tool from the latekvo/opencode fork
-// (packages/core/src/tool/plugin/session-send.ts), on the public plugin API. Installing the file is the switch.
+// Lets an agent message another session with `opencode.session.send`. Installing the plugin is the switch.
 import { Plugin, Tool } from "@opencode/plugin/effect"
 import { Effect, Schema } from "effect"
 
@@ -29,7 +28,7 @@ const truncate = (value: string, max: number) => {
 }
 
 export default Plugin.define({
-  id: "local.session-send",
+  id: "oc-plugins.session-send",
   effect: Effect.fn(function* (ctx) {
     yield* ctx.tool.transform((editor) => {
       editor.add({
