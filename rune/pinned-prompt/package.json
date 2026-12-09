@@ -1,0 +1,12 @@
+{
+  "name": "pinned-prompt",
+  "version": "0.1.0",
+  "private": true,
+  "scripts": {
+    "types": "\"/Applications/OpenCode (Rune).app/Contents/MacOS/opencode-desktop\" --write-plugin-types .rune-types",
+    "typecheck": "tsc -p tsconfig.json"
+  },
+  "devDependencies": {
+    "typescript": "^5.9.0"
+  }
+}
